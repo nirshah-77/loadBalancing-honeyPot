@@ -26,3 +26,14 @@ RECOVER_THRESHOLD = 1    # consecutive successes before a DOWN backend is marked
 
 # Forwarding
 FORWARD_TIMEOUT = 5      # seconds to wait for a backend to answer a real request
+
+# --- Stage 2: rate limiting ---
+
+# Fixed-window limiter
+RATE_LIMIT_MAX = 10        # max requests allowed per window
+RATE_LIMIT_WINDOW = 10     # window length in seconds
+
+# Token-bucket limiter (used after the swap)
+BUCKET_CAPACITY = 10       # max burst size (tokens the bucket can hold)
+BUCKET_REFILL_RATE = 1.0   # tokens added per second (the sustained allowed rate)
+
