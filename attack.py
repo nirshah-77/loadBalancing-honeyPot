@@ -6,12 +6,13 @@ import sys
 import aiohttp
 
 
-async def main(n: int, url: str) -> None:
+async def main(n: int, url: str, client_id: str = None) -> None:
     counts: dict[int, int] = {}
+    headers = {"X-Client-Id": client_id} if client_id else {}
 
     async with aiohttp.ClientSession() as session:
         async def hit():
-            async with session.get(url) as r:
+            async with session.get(url, headers=headers) as r:
                 counts[r.status] = counts.get(r.status, 0) + 1
 
         await asyncio.gather(*(hit() for _ in range(n)))
@@ -24,4 +25,5 @@ async def main(n: int, url: str) -> None:
 if __name__ == "__main__":
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 50
     url = sys.argv[2] if len(sys.argv) > 2 else "http://localhost:8000/products"
-    asyncio.run(main(n, url))
+    client_id = sys.argv[3] if len(sys.argv) > 3 else None
+    asyncio.run(main(n, url, client_id))

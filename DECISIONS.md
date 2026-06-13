@@ -115,19 +115,103 @@ When we WOULD block instead (the limits of this design):
 - **Chosen:** v2–v3 classify purely on rate-limit breach. A thin `ClientClassifier`
   abstraction wraps this so v4 behavioral fingerprinting (e.g. JA3 / TLS fingerprinting,
   user-agent analysis) slots in without editing routing code.
+- **Sticky flagging (v3, default ON):** once a client trips the limiter it is added to a
+  `flagged` set and stays SUSPICIOUS until a manual `POST /admin/refresh-honeypot` reset,
+  rather than auto-recovering when its token bucket refills. **Why:** an attacker, once caught,
+  should stay in the dead end (matches the honeypot mental model), and it makes the trap
+  reproducibly demonstrable from a single machine. `sticky=False` restores auto-recovery.
+- **Runtime data updates (testing/control plane):** backends expose `PUT /products` to mutate
+  their catalog at runtime, and the LB exposes `POST /admin/clear-live` to invalidate the live
+  cache on demand. This lets a real user see updated data immediately while the frozen honeypot
+  snapshot stays on the old data — proving the two caches are truly independent. The honeypot
+  snapshot only changes via the manual `refresh-honeypot` reset.
 - **Why the interface:** Same swappable-strategy instinct — keep detection decoupled from
   routing so the signal can evolve.
-- **v4 note:** JA3 operates on the TLS handshake, which has an architectural implication
-  (the LB must terminate TLS to see it). Tool choice deferred until v4 — by then we'll
-  understand our own traffic well enough to pick the right one.
+- **v4 — LOCKED: weighted multi-signal `BehavioralClassifier` (HTTP-layer + simulated JA3).**
+  Detection moves from the single rate-breach signal to a **weighted score over five signals**:
+  rate breach (weight 1.0, still trips alone — preserves v2/v3 behavior), bad User-Agent (0.6),
+  empty UA (0.3), path scanning (0.5), fast request cadence (0.4), simulated JA3 (0.7). Flag when
+  the sum ≥ `SUSPICION_THRESHOLD` (1.0). **Why weighted:** no single *weak* signal trips (low
+  false positives), but combinations catch the **low-and-slow attacker who stays under the rate
+  limit** — the whole reason behavioral detection exists. Sticky flagging carries over.
+- **v4 — JA3 is SIMULATED (honest limitation).** Real JA3 needs the raw TLS ClientHello, i.e. the
+  LB must **terminate TLS** and parse handshake bytes before OpenSSL — heavy/brittle plumbing that
+  isn't the learning goal. So the client sends an `X-JA3` header (dev affordance, like
+  `X-Client-Id`) checked against a denylist; the *classification* logic is real, only the
+  fingerprint *source* is stubbed. Real JA3/TLS termination is documented as future work. Swap is
+  one line in `lb.py` (`RateBasedClassifier` → `BehavioralClassifier`). Spec + code in
+  STAGE_4_GUIDE.md.
+- **v4 — two problems found during testing, both fixed:**
+  1. **Path signal was dead code.** `handle()` was only registered for `GET /products`, so the
+     classifier never saw any other path and `signal_path_scanning` could never fire. **Fix:**
+     `handle()` is now a **catch-all** (`add_route("*", "/{tail:.*}", handle)`) registered *after*
+     the specific routes, with a 404 branch for a NORMAL client on an unknown path. Every request
+     now passes the classifier; `/products` and `/admin/*` still match their own handlers first.
+  2. **Control plane had no authentication.** Behavior can't separate a real admin from an
+     attacker — *identity* must. **Fix:** a single operator **id/password (HTTP Basic Auth)** via
+     an `admin_only` wrapper guards all `/admin/*` routes (inventory write, honeypot reset, live
+     clear). Authenticated admins bypass the classifier; the `/admin` recon signal only fires on
+     the anonymous data plane. **Limitation:** Basic Auth needs HTTPS (base64 ≠ encryption); plain
+     HTTP is a documented stub. Creds via `ADMIN_USER`/`ADMIN_PASS` env (default `change-me-please`).
 
-### 8. Honeypot response realism — **Identical responses in v1**
-- **Chosen:** Serve the frozen snapshot as-is, byte-identical every time, in v1.
-- **Limitation (documented on purpose):** A sophisticated attacker could fingerprint the
-  lack of variation (identical bytes, constant/instant latency, frozen timestamps) and
-  realize it's a trap.
-- **Future work:** Inject synthetic `served_at` timestamps and small latency jitter to make
-  the frozen snapshot look "live." Deferred to v4+.
+### 8. Honeypot response realism — **Identical in v1–v3; LOCKED for v4: synthetic timestamp + latency jitter**
+- **v1–v3:** Serve the frozen snapshot as-is, byte-identical every time.
+- **Limitation that drove the v4 fix:** A sophisticated attacker could fingerprint the lack of
+  variation (identical bytes, constant/instant latency, frozen timestamps) and realize it's a trap.
+- **v4 — LOCKED:** every honeypot read gets a fresh synthetic `served_at` timestamp **and** a
+  small random **latency jitter** (`HONEYPOT_JITTER_MIN`..`MAX`), so the dead end looks "live."
+  The **product data stays frozen** — only the *envelope* varies — and the cached snapshot is
+  never mutated (decorate a shallow copy on the way out). **Rejected:** jittering the data itself
+  (e.g. stock counts), because impossible values are a *worse* tell than static data. Code in
+  STAGE_4_GUIDE.md §3.4.
+
+### 9. Containerization — **Deferred (Docker not installed on the dev machine)**
+- **Chosen:** Run everything **locally with multiple terminals/processes** for now. Docker /
+  docker-compose is **not used**.
+- **Why:** Docker isn't installed on the current machine, and it's a convenience/reproducibility
+  layer — not required to build or learn any stage. All concepts (LB, rate limiting, caching,
+  honeypot) work fine as local processes.
+- **What this costs:** the one-command `docker compose up` convenience and the "I containerized
+  a multi-service app + service-name networking" talking point. Mitigation: we still *understand*
+  the concept and can add it later (see Appendix).
+- **v3 implication:** Redis was going to come via `docker run redis`. Without Docker, use one of:
+  Memurai (native Windows), Redis in WSL2, a free hosted Redis (Redis Cloud), or a temporary
+  in-memory fallback. Decision deferred to the start of v3.
+
+### 10. Data tier — **Dedicated in-memory DB service + write-through-then-invalidate (v3.5)**
+- **Chosen:** Introduce one shared **in-memory database service** (its own process, port 9000,
+  a plain dict) as the single source of truth. Backends become **stateless readers** of it.
+- **Read topology on a cache miss:** **LB → backend → DB.** The backend stays in the read path
+  so the load balancer keeps its purpose (balancing + health checks), with backends acting as
+  the "application tier" that would hold business logic/auth in a real system. The DB sits
+  behind the backends.
+- **Why a dedicated service (not Redis-as-DB or SQLite):** keeps "cache vs database" distinct
+  (a learning goal); backends are separate processes so a shared store must be its own process;
+  in-memory keeps it simple while still being a real data tier.
+- **Write path:** **admin-only per-item `PUT /admin/products/{id}` through the LB.** Writes are
+  an operator action, so they bypass the rate limiter/honeypot and live on the control plane.
+- **Write policy — write-through, then *targeted* invalidate:** a write (1) updates the DB, then
+  (2) invalidates only the changed item's cache keys so the next read repopulates fresh from the
+  DB. **Order matters:** DB first, then invalidate — never invalidate before the DB write
+  succeeds, or the cache could repopulate stale data. If invalidation fails (Redis down), the DB
+  is correct and the cache is stale until TTL — acceptable, surfaced in the response.
+- **Cache granularity — per-item keys (the invalidation fix):** items are cached individually
+  under `live:product:<id>`, with the full list under `live:products`. A write to one item
+  invalidates **only** `live:product:<id>` **+** `live:products` (the list blob contains that
+  item, so it must refresh once) — every *other* hot item survives. **Why:** caching the whole
+  catalog under a single key meant any single write forced a full cache wipe, evicting unrelated
+  hot items and causing a needless cache-miss storm + DB load. Spec in STAGE_3_5_GUIDE.md §3.6.
+- **Honeypot on writes:** **stays frozen.** Writes touch DB + live cache only, never the
+  snapshot. The snapshot changes only via the manual `refresh-honeypot` reset.
+- **Retires the Stage-3 `update.py` fan-out hack** and the backend's `PUT /products`: with one
+  source of truth there's no per-backend divergence to patch.
+- **Invalidation-failure policy — (b) hard error:** if the DB write succeeds but cache
+  invalidation fails (Redis down), return `502` rather than success-with-warning, so the operator
+  knows the cache is stale and retries. The DB write is idempotent (same `{id: patch}`), so a
+  retry is safe. Never invalidate before the DB write succeeds.
+- **Note:** the write-through orchestration body is now **implemented** (per-item, targeted
+  invalidation, hard-error policy) in STAGE_3_5_GUIDE.md §3.6. §3.5 keeps the whole-list skeleton
+  only as a superseded teaching reference.
 
 ---
 
@@ -150,4 +234,50 @@ one-line change at the instantiation site and never touches consuming code:
 - **v1** — LB + backends + active health checks (skeleton; traffic flows, dead backends drop)
 - **v2** — Fixed-window rate limiter → token bucket (the gate; clients get classified)
 - **v3** — Redis live cache + honeypot frozen snapshot (the payoff; attackers trapped)
-- **v4** — Behavioral detection / JA3 + honeypot realism (the depth)
+- **v3.5** — Dedicated in-memory DB service + write-through; backends become stateless readers
+- **v4** — Weighted multi-signal behavioral detection (HTTP-layer + simulated JA3) + honeypot realism (the depth) — speccd in STAGE_4_GUIDE.md
+
+---
+
+## Cross-stage production-hardening audit
+
+A deliberate pass over **all** stage guides, cataloguing simplifications that are fine for the
+local learning project but compromise **security / privacy / throughput** in production —
+written in the same Problem / Why-it's-fine-here / Production-fix shape as Stage 4's two
+found issues. See **PRODUCTION_HARDENING.md**.
+
+Headline thread: **client identity** — `request.remote` (Stage 2), `X-Client-Id` (Stage 3),
+and the missing `X-Forwarded-For` (Stage 1) are three faces of one question: *behind other
+proxies, how do you know who the client is, and why can't you trust what they tell you?*
+Highest-severity items: proxy-aware client identity (2.1), unverified `X-Client-Id` (3.1),
+backends binding `0.0.0.0` / LB bypass (1.2), and the unauthenticated DB tier (3.5.1).
+
+---
+
+## Appendix: Adding Docker later (what would need to change)
+
+Docker is deferred (decision 9). If/when it's installed and you want to containerize as a
+final polish step, **none of the application logic changes** — only packaging/wiring is added:
+
+1. **Add `requirements.txt`** (if not already present): list `aiohttp`, and from v3 `redis`.
+2. **Add a `Dockerfile`** — one image used by both the LB and the backends:
+   ```dockerfile
+   FROM python:3.12-slim
+   WORKDIR /app
+   COPY requirements.txt .
+   RUN pip install --no-cache-dir -r requirements.txt
+   COPY . .
+   # command supplied per-service by docker-compose
+   ```
+3. **Add a `docker-compose.yml`** — one service per process: `backend1/2/3`, `lb`, and (from
+   v3) `redis`. The LB exposes port 8000 to the host; backends use `expose` only.
+4. **Switch addresses from `localhost` to service names.** This is the only "gotcha": inside
+   the compose network, services reach each other by name (`backend1:8001`), not `localhost`.
+   Our `config.py` already reads `LB_BACKENDS` from an env var, so compose just injects:
+   `LB_BACKENDS=backend1:8001,backend2:8002,backend3:8003`. Likewise the v3 `REDIS_URL` would
+   point at the `redis` service name instead of `localhost`.
+5. **Re-run the same verification checks** inside Docker, killing a *container*
+   (`docker compose stop backend2`) instead of a terminal.
+
+Because configuration is already env-var driven, the code is "Docker-ready" without edits —
+adding Docker is purely additive.

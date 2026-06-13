@@ -1,14 +1,10 @@
-# backend.py
-# A trivial product-catalog API. Run several copies on different ports.
+# backend.py  (Stage 3.5 version)
+# A stateless product-catalog API that reads from a central DB service.
 import argparse
+import aiohttp
 from aiohttp import web
 
-# Hardcoded data — the content doesn't matter; the point is it's read-heavy & stale-tolerant.
-PRODUCTS = [
-    {"id": 1, "name": "Keyboard", "price": 49.99},
-    {"id": 2, "name": "Mouse", "price": 19.99},
-    {"id": 3, "name": "Monitor", "price": 199.99},
-]
+import config
 
 
 def make_app(port: int) -> web.Application:
@@ -16,15 +12,39 @@ def make_app(port: int) -> web.Application:
 
     @routes.get("/products")
     async def products(request):
-        # "served_by" lets us SEE which backend answered — essential for verifying round-robin.
-        return web.json_response({"served_by": port, "products": PRODUCTS})
+        session = request.app["session"]
+        async with session.get(
+            f"{config.DB_URL}/products",
+            timeout=aiohttp.ClientTimeout(total=config.DB_TIMEOUT),
+        ) as resp:
+            data = await resp.json()
+        # served_by proves which backend the LB picked; products come from the shared DB.
+        return web.json_response({"served_by": port, "products": data["products"]})
+
+    @routes.get("/products/{id}")
+    async def product(request):
+        session = request.app["session"]
+        pid = request.match_info["id"]
+        async with session.get(
+            f"{config.DB_URL}/products/{pid}",
+            timeout=aiohttp.ClientTimeout(total=config.DB_TIMEOUT),
+        ) as resp:
+            return web.json_response(await resp.json(), status=resp.status)
 
     @routes.get("/health")
     async def health(request):
         return web.json_response({"status": "ok"})
 
+    async def on_startup(app):
+        app["session"] = aiohttp.ClientSession()
+
+    async def on_cleanup(app):
+        await app["session"].close()
+
     app = web.Application()
     app.add_routes(routes)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
     return app
 
 
@@ -33,6 +53,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
     web.run_app(make_app(args.port), host="0.0.0.0", port=args.port)
+
 
 # entire explanation
 # import argparse

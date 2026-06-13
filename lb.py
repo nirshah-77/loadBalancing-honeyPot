@@ -8,7 +8,10 @@ from aiohttp import web
 import config
 from strategy import Backend, RoundRobin, NoHealthyBackendError
 from ratelimiter import FixedWindow, TokenBucket
-from classifier import RateBasedClassifier, Verdict
+from classifier import BehavioralClassifier, Verdict
+from cache import Cache
+from honeypot import Honeypot
+from admin import make_admin_routes
 
 
 # Shared state: the runtime backend objects and the chosen strategy.
@@ -19,8 +22,42 @@ strategy = RoundRobin()   # <-- swap this one line in v2 to LeastConnections()
 limiter = FixedWindow(config.RATE_LIMIT_MAX, config.RATE_LIMIT_WINDOW)
 # To swap algorithms later, change ONLY this line:
 # limiter = TokenBucket(config.BUCKET_CAPACITY, config.BUCKET_REFILL_RATE)
-classifier = RateBasedClassifier(limiter)
+classifier = BehavioralClassifier(limiter, sticky=True)
 
+# Stage 3: Caching & Honeypot setup
+cache = Cache(config.REDIS_URL)
+session: aiohttp.ClientSession = None  # set on startup; used by fetch + health
+
+
+async def fetch_products():
+    """Pull the catalog from a healthy backend. Used for cache misses AND honeypot warming."""
+    healthy = [b for b in backends if b.healthy]
+    backend = strategy.choose_backend(healthy)  # raises NoHealthyBackendError if none
+    async with session.get(
+        f"{backend.url}/products",
+        timeout=aiohttp.ClientTimeout(total=config.FORWARD_TIMEOUT),
+    ) as resp:
+        return await resp.json()
+
+
+async def fetch_product(item_id: str):
+    """Pull an individual product from a healthy backend. Returns status and payload."""
+    healthy = [b for b in backends if b.healthy]
+    backend = strategy.choose_backend(healthy)  # raises NoHealthyBackendError if none
+    async with session.get(
+        f"{backend.url}/products/{item_id}",
+        timeout=aiohttp.ClientTimeout(total=config.FORWARD_TIMEOUT),
+    ) as resp:
+        return resp.status, await resp.json()
+
+
+honeypot = Honeypot(cache, fetch_products)
+
+
+def resolve_client_id(request):
+    # X-Client-Id is a DEV/TEST convenience to simulate multiple clients from one machine.
+    # In production we rely on the real peer IP.
+    return request.headers.get("X-Client-Id") or request.remote
 
 
 async def check_backend(session: aiohttp.ClientSession, b: Backend) -> None:
@@ -57,53 +94,139 @@ async def health_check_loop(session: aiohttp.ClientSession) -> None:
 
 
 async def handle(request: web.Request) -> web.Response:
-    client_id = request.remote  # the client's IP; we are the proxy so this is the real peer
+    client_id = resolve_client_id(request)
 
-    # --- Stage 2: classify before doing any work ---
+    # --- Stage 2 decision ---
     if classifier.classify(client_id, request) == Verdict.SUSPICIOUS:
-        return web.json_response({"error": "rate limit exceeded"}, status=429)
-        # v3: this line becomes "route to the honeypot" instead of 429.
+        # --- honeypot path: frozen snapshot ---
+        try:
+            data = await honeypot.serve(config.CACHE_KEY)
+        except NoHealthyBackendError:
+            return web.json_response({"error": "no healthy backends"}, status=503)
+        except Exception:
+            # Redis is down -> degrade gracefully: fetch catalog directly from backend
+            try:
+                data = await fetch_products()
+            except NoHealthyBackendError:
+                return web.json_response({"error": "no healthy backends"}, status=503)
+            except Exception:
+                return web.json_response({"error": "backend request failed"}, status=502)
+        return web.json_response(data, headers={"X-Served": "honeypot"})
 
-    # --- Stage 1 path (unchanged) ---
-    healthy = [b for b in backends if b.healthy]
+    # NEW: only /products is a real endpoint. A NORMAL client on any other path = harmless 404.
+    if request.path != "/products":
+        return web.json_response({"error": "not found"}, status=404)
+
+    # --- real-user path: live cache (cache-aside) ---
+    try:
+        cached = await cache.get_live(config.CACHE_KEY)
+    except Exception:
+        cached = None  # Redis down -> degrade gracefully, fall through to backend
+    if cached is not None:
+        return web.json_response(cached, headers={"X-Cache": "HIT"})
 
     try:
-        backend = strategy.choose_backend(healthy)
+        data = await fetch_products()
     except NoHealthyBackendError:
         return web.json_response({"error": "no healthy backends"}, status=503)
-
-    session: aiohttp.ClientSession = request.app["session"]
-    target = f"{backend.url}{request.rel_url}"
-    backend.in_flight += 1
-    try:
-        async with session.request(
-            request.method,
-            target,
-            timeout=aiohttp.ClientTimeout(total=config.FORWARD_TIMEOUT),
-        ) as resp:
-            body = await resp.read()
-            return web.Response(body=body, status=resp.status, content_type=resp.content_type)
     except Exception:
-        # Backend died mid-request, timed out, or refused the connection.
-        return web.json_response({"error": "backend request failed", "backend": backend.url}, status=502)
-    finally:
-        backend.in_flight -= 1
+        return web.json_response({"error": "backend request failed"}, status=502)
+
+    try:
+        await cache.set_live(config.CACHE_KEY, data, ttl=config.LIVE_TTL)
+    except Exception:
+        pass  # Redis down -> still serve the user fresh from the backend
+    return web.json_response(data, headers={"X-Cache": "MISS"})
+
+
+async def handle_item(request: web.Request) -> web.Response:
+    client_id = resolve_client_id(request)
+    item_id = request.match_info["id"]
+
+    # --- Stage 2 decision ---
+    if classifier.classify(client_id, request) == Verdict.SUSPICIOUS:
+        # --- honeypot path: frozen snapshot ---
+        try:
+            data = await honeypot.serve(config.CACHE_KEY)
+        except NoHealthyBackendError:
+            return web.json_response({"error": "no healthy backends"}, status=503)
+        except Exception:
+            # Redis is down -> degrade gracefully: fetch from backend directly
+            try:
+                status, data = await fetch_product(item_id)
+                if status != 200:
+                    return web.json_response(data, status=status, headers={"X-Served": "honeypot"})
+                return web.json_response(data, headers={"X-Served": "honeypot"})
+            except NoHealthyBackendError:
+                return web.json_response({"error": "no healthy backends"}, status=503)
+            except Exception:
+                return web.json_response({"error": "backend request failed"}, status=502)
+
+        # Serve the product from the loaded frozen snapshot
+        products = data.get("products", []) if isinstance(data, dict) else []
+        try:
+            pid = int(item_id)
+            item = next((p for p in products if p["id"] == pid), None)
+            if item is None:
+                return web.json_response({"error": "not found"}, status=404, headers={"X-Served": "honeypot"})
+            return web.json_response(item, headers={"X-Served": "honeypot"})
+        except ValueError:
+            return web.json_response({"error": "invalid product id format"}, status=400, headers={"X-Served": "honeypot"})
+
+    # --- real-user path: live cache (cache-aside) ---
+    try:
+        cached = await cache.get_item(item_id)
+    except Exception:
+        cached = None  # Redis down -> degrade gracefully, fall through to backend
+    if cached is not None:
+        return web.json_response(cached, headers={"X-Cache": "HIT"})
+
+    try:
+        status, data = await fetch_product(item_id)
+        if status != 200:
+            return web.json_response(data, status=status)
+    except NoHealthyBackendError:
+        return web.json_response({"error": "no healthy backends"}, status=503)
+    except Exception:
+        return web.json_response({"error": "backend request failed"}, status=502)
+
+    try:
+        await cache.set_item(item_id, data, ttl=config.LIVE_TTL)
+    except Exception:
+        pass  # Redis down -> still serve the user fresh from the backend
+    return web.json_response(data, headers={"X-Cache": "MISS"})
 
 
 async def on_startup(app: web.Application) -> None:
-    app["session"] = aiohttp.ClientSession()
-    await check_all(app["session"])  # one accurate pass BEFORE we start serving
-    app["health_task"] = asyncio.create_task(health_check_loop(app["session"]))
+    global session
+    session = aiohttp.ClientSession()
+    app["session"] = session
+    await check_all(session)  # one accurate pass BEFORE we start serving
+    app["health_task"] = asyncio.create_task(health_check_loop(session))
 
 
 async def on_cleanup(app: web.Application) -> None:
     app["health_task"].cancel()
-    await app["session"].close()
+    await session.close()
+    await cache.close()
+
+
+async def write_item_to_db(item_id, item):
+    """Canonical write: push a single product update to the DB service. Used by the admin write route."""
+    async with session.put(
+        f"{config.DB_URL}/products/{item_id}",
+        json=item,
+        timeout=aiohttp.ClientTimeout(total=config.DB_TIMEOUT),
+    ) as resp:
+        return await resp.json()
 
 
 def make_app() -> web.Application:
     app = web.Application()
-    app.router.add_route("*", "/{tail:.*}", handle)  # forward ALL paths/methods
+    app.router.add_get("/products", handle)  # specialized path for caching catalog list
+    app.router.add_get("/products/{id}", handle_item)  # per-item cached path
+    app.add_routes(make_admin_routes(cache, classifier, write_db_fn=write_item_to_db))
+    app.router.add_route("*", "/{tail:.*}", handle)  # catch-all: every OTHER path -> classifier
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     return app
